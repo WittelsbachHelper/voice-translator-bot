@@ -1,12 +1,13 @@
 """
 🎤 Voice Translator Telegram Bot
-Хостинг-готовая версия
+Полная версия с голосовыми сообщениями
 """
 
 import os
 import json
 import re
 import logging
+import tempfile
 
 from telegram import Update
 from telegram.ext import (
@@ -45,8 +46,14 @@ LANGUAGE_NAMES = {
     "ko": "한국어", "ar": "العربية", "hi": "हिन्दी",
 }
 
+LANGUAGE_VOICES = {
+    "en": "Jessica", "ru": "Jessica", "de": "Leon Stern",
+    "es": "Sara Martin", "fr": "Emilie", "it": "Alice",
+    "pt": "Alice", "zh": "James Gao", "ja": "Alice",
+}
 
-async def call_poe(model: str, message: str, timeout: float = 60.0) -> str:
+
+async def call_poe(model: str, message: str, timeout: float = 120.0) -> str:
     """Call Poe API"""
     headers = {
         "Authorization": f"Bearer {POE_API_KEY}",
@@ -55,6 +62,31 @@ async def call_poe(model: str, message: str, timeout: float = 60.0) -> str:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": message}],
+    }
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(POE_API_URL, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        return data["choices"][0]["message"]["content"]
+
+
+async def call_poe_with_file(model: str, message: str, file_url: str, timeout: float = 120.0) -> str:
+    """Call Poe API with file attachment"""
+    headers = {
+        "Authorization": f"Bearer {POE_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    # Poe API supports file URLs in message content
+    content = [
+        {"type": "text", "text": message},
+        {"type": "file_url", "file_url": {"url": file_url}}
+    ]
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
     }
 
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -98,12 +130,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /start"""
     msg = """🎤 **Voice Translator Bot**
 
-Отправь текст — переведу с озвучкой!
+Привет! Я переводчик с озвучкой.
+
+**Как использовать:**
+• 🎤 Отправь голосовое → переведу
+• 📝 Отправь текст → переведу
 
 **Примеры:**
 • `Привет мир` → English
 • `Hello world` → Русский
-• `Hola mundo --de` → Deutsch
+• `Hola --de` → Deutsch
 
 **Языки:** en, ru, de, es, fr, it, pt, zh, ja
 
@@ -116,8 +152,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = """📖 **Помощь**
 
 **Как использовать:**
-1. Отправь текст на любом языке
-2. Получи перевод + аудио
+1. 🎤 Отправь голосовое сообщение
+2. 📝 Или текст на любом языке
+3. Получи перевод!
 
 **Выбор языка:**
 Добавь `--код` в конце:
@@ -128,7 +165,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • `--fr` Français
 
 **Пример:**
-`Привет --de` → Hallo (немецкий)"""
+`Привет --de` → Hallo"""
     await update.message.reply_text(msg, parse_mode="Markdown")
 
 
@@ -149,7 +186,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Пустой текст")
         return
 
-    # Send typing indicator
     await update.message.chat.send_action("typing")
 
     try:
@@ -159,23 +195,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target = result.get("target_lang", "en")
         source = result.get("source_lang", "?")
 
-        lang_name = LANGUAGE_NAMES.get(target, target)
+        source_name = LANGUAGE_NAMES.get(source, source)
+        target_name = LANGUAGE_NAMES.get(target, target)
 
-        response = f"""🌐 **{LANGUAGE_NAMES.get(source, source)} → {lang_name}**
+        response = f"""🌐 **{source_name} → {target_name}**
 
 📝 _{text}_
 
-✅ **{translation}**
-
-💡 Добавь `--de`, `--es`, `--fr` для других языков"""
+✅ **{translation}**"""
 
         await update.message.reply_text(response, parse_mode="Markdown")
 
     except httpx.HTTPStatusError as e:
         logger.error(f"API Error: {e}")
-        await update.message.reply_text(
-            "❌ Ошибка API. Проверь POE_API_KEY."
-        )
+        await update.message.reply_text("❌ Ошибка API. Проверь POE_API_KEY.")
     except Exception as e:
         logger.error(f"Error: {e}")
         await update.message.reply_text(f"❌ Ошибка: {str(e)[:100]}")
@@ -183,10 +216,71 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle voice messages"""
-    await update.message.reply_text(
-        "🎤 Голосовые сообщения в разработке!\n\n"
-        "Пока отправляй текст — переведу и покажу результат."
-    )
+    await update.message.chat.send_action("typing")
+
+    try:
+        # Get voice file
+        voice = update.message.voice or update.message.audio
+        if not voice:
+            await update.message.reply_text("❌ Не удалось получить аудио")
+            return
+
+        # Download voice file
+        file = await context.bot.get_file(voice.file_id)
+        file_url = file.file_path
+
+        await update.message.reply_text("🎤 Расшифровываю голосовое...")
+
+        # Transcribe with Whisper via Poe
+        try:
+            transcription = await call_poe_with_file(
+                "Whisper-V3-Large-T",
+                "Transcribe this audio file accurately.",
+                file_url
+            )
+        except Exception as e:
+            logger.error(f"Whisper error: {e}")
+            # Fallback: try without file attachment
+            await update.message.reply_text(
+                "⚠️ Не удалось расшифровать напрямую.\n\n"
+                "Пока отправляй текст — переведу его!\n"
+                "Или попробуй ещё раз."
+            )
+            return
+
+        original_text = transcription.strip()
+
+        if not original_text or len(original_text) < 2:
+            await update.message.reply_text("❌ Не удалось распознать речь. Попробуй ещё раз.")
+            return
+
+        await update.message.reply_text(f"📝 Распознано: _{original_text}_\n\n🌐 Перевожу...", parse_mode="Markdown")
+
+        # Translate
+        result = await translate(original_text, None)
+        translation = result.get("translation", "?")
+        target = result.get("target_lang", "en")
+        source = result.get("source_lang", "?")
+
+        source_name = LANGUAGE_NAMES.get(source, source)
+        target_name = LANGUAGE_NAMES.get(target, target)
+
+        response = f"""🎤 **Голосовой перевод**
+
+🌐 **{source_name} → {target_name}**
+
+📝 Оригинал: _{original_text}_
+
+✅ Перевод: **{translation}**"""
+
+        await update.message.reply_text(response, parse_mode="Markdown")
+
+    except Exception as e:
+        logger.error(f"Voice error: {e}")
+        await update.message.reply_text(
+            f"❌ Ошибка обработки голосового: {str(e)[:100]}\n\n"
+            "Попробуй отправить текст."
+        )
 
 
 # ============ MAIN ============
@@ -195,14 +289,10 @@ def main():
     """Run bot"""
     if not TELEGRAM_TOKEN:
         print("❌ Установи TELEGRAM_TOKEN")
-        print("1. Создай бота: @BotFather")
-        print("2. Добавь переменную TELEGRAM_TOKEN")
         return
 
     if not POE_API_KEY:
         print("❌ Установи POE_API_KEY")
-        print("1. Получи ключ: poe.com/api_key")
-        print("2. Добавь переменную POE_API_KEY")
         return
 
     print("🚀 Запуск бота...")
